@@ -4,6 +4,14 @@
 
 プロジェクトのすべての重要な変更が本ファイルに記録されます。
 
+## [2.0.1] - 2026-12-21
+
+### Fixed
+- **GitHub Actions リリースビルドの Tauri バージョン不一致エラーを修正 (`package.json`, `package-lock.json`)**:
+  - Rust 側 `tauri v2.13.1` に合わせて、`@tauri-apps/api` を `^2.13.0`、`@tauri-apps/cli` を `^2.13.1` へ更新し、`package-lock.json` を同期。
+
+---
+
 ## [2.0.0] - 2026-12-21
 
 ### Changed

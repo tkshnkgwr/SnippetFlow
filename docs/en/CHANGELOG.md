@@ -4,6 +4,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.1] - 2026-12-21
+
+### Fixed
+- **Fixed Tauri Version Mismatch Error in GitHub Actions Release Build (`package.json`, `package-lock.json`)**:
+  - Updated `@tauri-apps/api` to `^2.13.0` and `@tauri-apps/cli` to `^2.13.1` to match Rust crate `tauri v2.13.1`, and synchronized `package-lock.json`.
+
+---
+
 ## [2.0.0] - 2026-12-21
 
 ### Changed

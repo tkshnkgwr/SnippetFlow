@@ -1,6 +1,6 @@
 [package]
 name = "SnippetFlow"
-version = "2.0.0"
+version = "2.0.1"
 description = "Fast and lightweight desktop snippet clipboard manager built with Tauri v2 and React"
 authors = ["tkshnkgwr"]
 license = "GPL-3.0-or-later"
