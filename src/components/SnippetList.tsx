@@ -3,13 +3,18 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Info } from 'lucide-react';
 import { Snippet, SortCriterion } from '../types';
+import { isTauriEnv, invokeCommand } from '../lib/tauri';
 import SnippetSearchBar from './SnippetSearchBar';
-import SnippetCard from './SnippetCard';
+import SnippetCard, { buildHighlightRegex } from './SnippetCard';
 import SnippetMultiSelectBar from './SnippetMultiSelectBar';
-import SnippetTooltip, { TooltipData } from './SnippetTooltip';
+import SnippetTooltip, { SnippetTooltipHandle } from './SnippetTooltip';
+
+const VIRTUAL_THRESHOLD = 150;
+const ESTIMATED_CARD_HEIGHT = 116;
+const VIRTUAL_OVERSCAN = 10;
 
 /**
  * スニペット一覧画面コンポーネントのProps定義。
@@ -17,6 +22,8 @@ import SnippetTooltip, { TooltipData } from './SnippetTooltip';
 export interface SnippetListProps {
   /** スニペットデータ全件 */
   snippets: Snippet[];
+  /** Rust バックエンドへの同期完了バージョン */
+  snippetsSyncVersion: number;
   /** 現在選択中のソート基準 */
   sortCriterion: SortCriterion;
   /** ソート基準変更イベントハンドラー */
@@ -52,6 +59,7 @@ export interface SnippetListProps {
  */
 export default function SnippetList({
   snippets,
+  snippetsSyncVersion,
   sortCriterion,
   onSortCriterionChange,
   onAddSnippet,
@@ -67,18 +75,33 @@ export default function SnippetList({
   onBulkRestore,
   onBulkHardDelete,
 }: SnippetListProps) {
+  const isTauri = useMemo(() => isTauriEnv(), []);
+
   // ローカル（コンポーネント内）状態管理
   const [searchText, setSearchText] = useState('');
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [showDeleted, setShowDeleted] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [copiedId, setCopiedId] = useState<number | null>(null);
-  // マウスカーソル位置に追従する補足説明ツールチップ
-  const [hoveredTooltip, setHoveredTooltip] = useState<TooltipData | null>(null);
 
-  const handleMouseMoveSnippet = (e: React.MouseEvent, snippet: Snippet) => {
+  const tooltipRef = useRef<SnippetTooltipHandle>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const prevSearchTextRef = useRef(searchText);
+
+  const [scrollTop, setScrollTop] = useState(0);
+  const [containerHeight, setContainerHeight] = useState(600);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
+
+  const handleMouseMoveSnippet = useCallback((e: React.MouseEvent, snippet: Snippet) => {
     if (!snippet.description) {
-      if (hoveredTooltip) setHoveredTooltip(null);
+      tooltipRef.current?.hide();
       return;
     }
 
@@ -93,46 +116,32 @@ export default function SnippetList({
     let x = mouseX + 14;
     let y = mouseY + 14;
 
-    // 画面右端からはみ出る場合は左側に反転
     if (x + tooltipWidth > windowWidth - 16) {
       x = mouseX - tooltipWidth - 10;
     }
-
-    // 画面下部からはみ出る場合は上側に反転
     if (y + tooltipHeight > windowHeight - 16) {
       y = mouseY - tooltipHeight - 10;
     }
 
-    setHoveredTooltip({
-      id: snippet.id,
-      text: snippet.description,
-      x: Math.max(10, x),
-      y: Math.max(10, y),
-    });
-  };
+    tooltipRef.current?.show(snippet.description, Math.max(10, x), Math.max(10, y));
+  }, []);
 
-  const handleMouseLeaveSnippet = () => {
-    setHoveredTooltip(null);
-  };
+  const handleMouseLeaveSnippet = useCallback(() => {
+    tooltipRef.current?.hide();
+  }, []);
 
-  const handleToggleTag = (tag: string) => {
+  const handleToggleTag = useCallback((tag: string) => {
     setSelectedTags(prev =>
       prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]
     );
-  };
-
-  const handleResetTags = () => {
-    setSelectedTags([]);
-  };
-
-  const [isTauri, setIsTauri] = useState(false);
-  useEffect(() => {
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-      setIsTauri(true);
-    }
   }, []);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const handleResetTags = useCallback(() => {
+    setSelectedTags([]);
+  }, []);
+
+  // ハイライト用正規表現（searchText 変更時のみ再生成）
+  const highlightRegex = useMemo(() => buildHighlightRegex(searchText), [searchText]);
 
   // 登録されているすべてのスニペットから一意なタグを収集する（タグクラウド表示用）
   const allTags = useMemo(() => {
@@ -145,22 +154,20 @@ export default function SnippetList({
     return Array.from(tagsSet);
   }, [snippets, showDeleted]);
 
-  // 検索条件に基づきフィルタリングを行い、かつ検索にかかった処理時間を計測する
+  // Web 環境向けフォールバック検索（Tauri 環境では JS 側の二重計算を完全スキップ）
   const fallbackSearch = useMemo(() => {
+    if (isTauri) return null;
     const start = performance.now();
 
     const lowerSearch = searchText.toLowerCase().trim();
     const result = snippets.filter(s => {
-      // 1. 論理削除フラグの検証（非表示設定の場合はスキップ）
       if (s.isDeleted && !showDeleted) return false;
 
-      // 2. 選択されたタグに一致するか検証（複数選択時：選択されたタグすべてを含むAND条件）
       if (selectedTags.length > 0) {
         const hasMatchingTag = selectedTags.every(t => s.tags.includes(t));
         if (!hasMatchingTag) return false;
       }
 
-      // 3. 検索キーワード（部分一致・ID一致など）を検証
       if (lowerSearch) {
         const matchesTitle = s.title.toLowerCase().includes(lowerSearch);
         const matchesContent = s.content.toLowerCase().includes(lowerSearch);
@@ -173,17 +180,14 @@ export default function SnippetList({
       return true;
     });
 
-    // 4. ソート基準（並び替え条件）の適用
     const sortedResult = [...result];
     sortedResult.sort((a, b) => {
-      // ピン留め（お気に入り）されているスニペットを常に最優先する
       const pinA = a.isPinned ? 1 : 0;
       const pinB = b.isPinned ? 1 : 0;
       if (pinB !== pinA) {
         return pinB - pinA;
       }
 
-      // 指定されたソート条件で並び替えを行う
       if (sortCriterion === 'updated_at_desc') {
         return b.updatedAt.localeCompare(a.updatedAt);
       } else if (sortCriterion === 'updated_at_asc') {
@@ -204,78 +208,148 @@ export default function SnippetList({
       filteredSnippets: sortedResult,
       queryTime: end - start,
     };
-  }, [snippets, searchText, selectedTags, showDeleted, sortCriterion]);
+  }, [isTauri, snippets, searchText, selectedTags, showDeleted, sortCriterion]);
 
-  const [filteredSnippets, setFilteredSnippets] = useState<Snippet[]>(fallbackSearch.filteredSnippets);
+  const [filteredSnippets, setFilteredSnippets] = useState<Snippet[]>(
+    () => fallbackSearch?.filteredSnippets ?? []
+  );
 
   useEffect(() => {
+    if (!isTauri) {
+      if (fallbackSearch) {
+        setFilteredSnippets(fallbackSearch.filteredSnippets);
+        onRecordQueryTime(fallbackSearch.queryTime);
+      }
+      return;
+    }
+
+    const searchTextChanged = prevSearchTextRef.current !== searchText;
+    prevSearchTextRef.current = searchText;
+    const shouldDebounce = searchTextChanged && searchText.trim().length > 0;
+
     let isMounted = true;
-    const performSearch = async () => {
-      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-        try {
-          const { invoke } = await import('@tauri-apps/api/core');
-          const res = await invoke<{ filteredSnippets: Snippet[]; queryTimeMs: number }>('search_snippets', {
-            snippets,
+    const runSearch = async () => {
+      try {
+        const res = await invokeCommand<{ filteredSnippets: Snippet[]; queryTimeMs: number }>(
+          'search_snippets',
+          {
             searchText,
             selectedTags,
             showDeleted,
             sortCriterion,
-          });
-          if (isMounted) {
-            setFilteredSnippets(res.filteredSnippets);
-            onRecordQueryTime(res.queryTimeMs);
-            return;
           }
-        } catch (e) {
-          console.error('Failed to search snippets via Rust backend:', e);
+        );
+        if (isMounted) {
+          setFilteredSnippets(res.filteredSnippets);
+          onRecordQueryTime(res.queryTimeMs);
         }
-      }
-      if (isMounted) {
-        setFilteredSnippets(fallbackSearch.filteredSnippets);
-        onRecordQueryTime(fallbackSearch.queryTime);
+      } catch (e) {
+        console.error('Failed to search snippets via Rust backend:', e);
       }
     };
-    performSearch();
+
+    if (shouldDebounce) {
+      const timer = setTimeout(() => {
+        void runSearch();
+      }, 150);
+      return () => {
+        isMounted = false;
+        clearTimeout(timer);
+      };
+    }
+
+    void runSearch();
     return () => {
       isMounted = false;
     };
-  }, [snippets, searchText, selectedTags, showDeleted, sortCriterion, fallbackSearch, onRecordQueryTime]);
+  }, [isTauri, snippetsSyncVersion, searchText, selectedTags, showDeleted, sortCriterion, fallbackSearch, onRecordQueryTime]);
+
+  // 仮想スクロール用コンテナサイズ監視
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    setContainerHeight(el.clientHeight || 600);
+    const handleResize = () => {
+      setContainerHeight(el.clientHeight || 600);
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    if (filteredSnippets.length > VIRTUAL_THRESHOLD) {
+      setScrollTop(e.currentTarget.scrollTop);
+    }
+  }, [filteredSnippets.length]);
+
+  const isVirtualized = filteredSnippets.length > VIRTUAL_THRESHOLD;
+  const { visibleSnippets, topSpacerHeight, bottomSpacerHeight } = useMemo(() => {
+    if (!isVirtualized) {
+      return {
+        visibleSnippets: filteredSnippets,
+        topSpacerHeight: 0,
+        bottomSpacerHeight: 0,
+      };
+    }
+    const startIndex = Math.max(0, Math.floor(scrollTop / ESTIMATED_CARD_HEIGHT) - VIRTUAL_OVERSCAN);
+    const visibleCount = Math.ceil(containerHeight / ESTIMATED_CARD_HEIGHT) + VIRTUAL_OVERSCAN * 2;
+    const endIndex = Math.min(filteredSnippets.length, startIndex + visibleCount);
+    return {
+      visibleSnippets: filteredSnippets.slice(startIndex, endIndex),
+      topSpacerHeight: startIndex * ESTIMATED_CARD_HEIGHT,
+      bottomSpacerHeight: Math.max(0, (filteredSnippets.length - endIndex) * ESTIMATED_CARD_HEIGHT),
+    };
+  }, [isVirtualized, filteredSnippets, scrollTop, containerHeight]);
 
   // 単一スニペットのコピー処理を行う関数
-  const handleCopySingle = (e: React.MouseEvent, snippet: Snippet) => {
-    e.stopPropagation();
-    onCopyText(snippet.content, snippet.title, snippet.id);
-    setCopiedId(snippet.id);
-    setTimeout(() => {
-      setCopiedId(null);
-    }, 2000);
-  };
+  const handleCopySingle = useCallback(
+    (e: React.MouseEvent, snippet: Snippet) => {
+      e.stopPropagation();
+      void onCopyText(snippet.content, snippet.title, snippet.id);
+      setCopiedId(snippet.id);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedId(null);
+      }, 2000);
+    },
+    [onCopyText]
+  );
 
   // 複数選択用のチェックボックス制御処理
-  const handleToggleSelect = (id: number) => {
+  const handleToggleSelect = useCallback((id: number) => {
     setSelectedIds(prev =>
       prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
     );
-  };
+  }, []);
 
-  const handleSelectAll = () => {
-    const activeFilteredIds = filteredSnippets.filter(s => !s.isDeleted).map(s => s.id);
-    const allSelected = activeFilteredIds.every(id => selectedIds.includes(id));
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
-    if (allSelected) {
-      setSelectedIds(prev => prev.filter(id => !activeFilteredIds.includes(id)));
+  const activeFilteredIds = useMemo(
+    () => filteredSnippets.filter(s => !s.isDeleted).map(s => s.id),
+    [filteredSnippets]
+  );
+
+  const isAllActiveSelected = useMemo(
+    () => activeFilteredIds.length > 0 && activeFilteredIds.every(id => selectedIdSet.has(id)),
+    [activeFilteredIds, selectedIdSet]
+  );
+
+  const handleSelectAll = useCallback(() => {
+    if (isAllActiveSelected) {
+      const activeSet = new Set(activeFilteredIds);
+      setSelectedIds(prev => prev.filter(id => !activeSet.has(id)));
     } else {
       setSelectedIds(prev => Array.from(new Set([...prev, ...activeFilteredIds])));
     }
-  };
+  }, [isAllActiveSelected, activeFilteredIds]);
 
   // データベース（スニペットデータ）をJSONファイルとしてエクスポート保存する関数
   const handleExportJSON = async () => {
     const jsonStr = JSON.stringify(snippets, null, 2);
     if (isTauri) {
       try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('export_snippets_json', { jsonStr });
+        await invokeCommand('export_snippets_json', { jsonStr });
       } catch (err) {
         if (err !== 'Cancelled') {
           alert('エクスポートに失敗しました: ' + err);
@@ -296,8 +370,7 @@ export default function SnippetList({
   const handleImportClick = async () => {
     if (isTauri) {
       try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        const content = await invoke<string>('import_snippets_json');
+        const content = await invokeCommand<string>('import_snippets_json');
         const parsed = JSON.parse(content);
         if (Array.isArray(parsed)) {
           const isValid = parsed.every(item =>
@@ -381,7 +454,12 @@ export default function SnippetList({
       />
 
       {/* メインカード一覧スクロール領域 */}
-      <div className="flex-1 overflow-y-auto min-h-0 space-y-3.5 pr-1" id="list-scroll-container">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto min-h-0 space-y-3.5 pr-1"
+        id="list-scroll-container"
+      >
         {filteredSnippets.length > 0 ? (
           <div className="space-y-3" id="snippet-cards-container">
             {/* 一覧ヘッダー（全選択チェックボックス） */}
@@ -389,10 +467,7 @@ export default function SnippetList({
               <div className="flex items-center space-x-2">
                 <input
                   type="checkbox"
-                  checked={
-                    filteredSnippets.filter(s => !s.isDeleted).length > 0 &&
-                    filteredSnippets.filter(s => !s.isDeleted).every(s => selectedIds.includes(s.id))
-                  }
+                  checked={isAllActiveSelected}
                   onChange={handleSelectAll}
                   className="w-3.5 h-3.5 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500 cursor-pointer"
                 />
@@ -402,14 +477,18 @@ export default function SnippetList({
               <span>作成 / 最終更新</span>
             </div>
 
+            {topSpacerHeight > 0 && (
+              <div style={{ height: `${topSpacerHeight}px` }} aria-hidden="true" />
+            )}
+
             {/* スニペットカード一覧 */}
-            {filteredSnippets.map((snippet) => (
+            {visibleSnippets.map((snippet) => (
               <SnippetCard
                 key={snippet.id}
                 snippet={snippet}
-                isSelected={selectedIds.includes(snippet.id)}
-                searchText={searchText}
-                copiedId={copiedId}
+                isSelected={selectedIdSet.has(snippet.id)}
+                highlightRegex={highlightRegex}
+                isCopied={copiedId === snippet.id}
                 onEditSnippet={onEditSnippet}
                 onToggleSelect={handleToggleSelect}
                 onCopySingle={handleCopySingle}
@@ -419,6 +498,10 @@ export default function SnippetList({
                 onMouseLeaveSnippet={handleMouseLeaveSnippet}
               />
             ))}
+
+            {bottomSpacerHeight > 0 && (
+              <div style={{ height: `${bottomSpacerHeight}px` }} aria-hidden="true" />
+            )}
           </div>
         ) : (
           /* 検索結果がゼロ件の場合の空状態カード */
@@ -465,7 +548,7 @@ export default function SnippetList({
       />
 
       {/* 補足説明スマートツールチップ */}
-      <SnippetTooltip tooltip={hoveredTooltip} />
+      <SnippetTooltip ref={tooltipRef} />
     </div>
   );
 }

@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { ArrowLeftRight, Copy, Check, FileText, Split, ArrowLeft } from 'lucide-react';
 import { Snippet } from '../types';
 import { computeDiff, DiffPart } from '../utils';
+import { isTauriEnv, invokeCommand } from '../lib/tauri';
 
 /**
  * スニペット差分比較画面コンポーネントのProps定義。
@@ -46,6 +47,15 @@ export default function SnippetCompare({
 
   const [copiedA, setCopiedA] = useState(false);
   const [copiedB, setCopiedB] = useState(false);
+  const copiedATimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedBTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedATimerRef.current) clearTimeout(copiedATimerRef.current);
+      if (copiedBTimerRef.current) clearTimeout(copiedBTimerRef.current);
+    };
+  }, []);
 
   const snippetA = snippets.find(s => s.id === snippetAId);
   const snippetB = snippets.find(s => s.id === snippetBId);
@@ -56,10 +66,9 @@ export default function SnippetCompare({
     let isMounted = true;
     const calculate = async () => {
       if (snippetA && snippetB) {
-        if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        if (isTauriEnv()) {
           try {
-            const { invoke } = await import('@tauri-apps/api/core');
-            const res = await invoke<Array<{ diff_type: 'Added' | 'Removed' | 'Unchanged'; value: string }>>(
+            const res = await invokeCommand<Array<{ diff_type: 'Added' | 'Removed' | 'Unchanged'; value: string }>>(
               'compute_snippet_diff',
               { oldText: snippetA.content, newText: snippetB.content }
             );
@@ -99,7 +108,11 @@ export default function SnippetCompare({
     if (snippetA) {
       onCopyText(snippetA.content, '比較元(A)の定型文', snippetA.id);
       setCopiedA(true);
-      setTimeout(() => setCopiedA(false), 2000);
+      if (copiedATimerRef.current) clearTimeout(copiedATimerRef.current);
+      copiedATimerRef.current = setTimeout(() => {
+        copiedATimerRef.current = null;
+        setCopiedA(false);
+      }, 2000);
     }
   };
 
@@ -107,7 +120,11 @@ export default function SnippetCompare({
     if (snippetB) {
       onCopyText(snippetB.content, '比較先(B)の定型文', snippetB.id);
       setCopiedB(true);
-      setTimeout(() => setCopiedB(false), 2000);
+      if (copiedBTimerRef.current) clearTimeout(copiedBTimerRef.current);
+      copiedBTimerRef.current = setTimeout(() => {
+        copiedBTimerRef.current = null;
+        setCopiedB(false);
+      }, 2000);
     }
   };
 

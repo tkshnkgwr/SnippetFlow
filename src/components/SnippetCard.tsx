@@ -8,14 +8,22 @@ import { Copy, Check, Edit2, Pin } from 'lucide-react';
 import { Snippet } from '../types';
 
 /**
- * 検索キーワードに一致する文字列をカラーハイライト表示する関数。
+ * 検索キーワード用のハイライト正規表現を生成します。
  */
-export const highlightText = (text: string, highlight: string) => {
+export function buildHighlightRegex(highlight: string): RegExp | null {
   const trimmed = highlight.trim();
-  if (!trimmed) {
+  if (!trimmed) return null;
+  return new RegExp(`(${trimmed.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')})`, 'gi');
+}
+
+/**
+ * 検索キーワードに一致する文字列をカラーハイライト表示する関数。
+ * `split(regex)` の奇数インデックス判定により、`/gi` フラグ付き RegExp の `lastIndex` 状態を回避します。
+ */
+export const highlightText = (text: string, regex: RegExp | null) => {
+  if (!regex) {
     return <span>{text}</span>;
   }
-  const regex = new RegExp(`(${trimmed.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')})`, 'gi');
   const parts = text.split(regex);
   return (
     <span>
@@ -37,10 +45,10 @@ export interface SnippetCardProps {
   snippet: Snippet;
   /** 複数選択チェック中フラグ */
   isSelected: boolean;
-  /** 検索文字列（ハイライト用） */
-  searchText: string;
-  /** 直近にコピーされたスニペットのID */
-  copiedId: number | null;
+  /** ハイライト用正規表現（メモ化済み） */
+  highlightRegex: RegExp | null;
+  /** 直近にコピー完了したカードかどうかのフラグ */
+  isCopied: boolean;
   /** 編集画面遷移ハンドラー */
   onEditSnippet: (id: number) => void;
   /** 選択トグルハンドラー */
@@ -60,11 +68,11 @@ export interface SnippetCardProps {
 /**
  * 個別スニペットカードの描画コンポーネント。
  */
-export const SnippetCard: React.FC<SnippetCardProps> = ({
+export const SnippetCard: React.FC<SnippetCardProps> = React.memo(({
   snippet,
   isSelected,
-  searchText,
-  copiedId,
+  highlightRegex,
+  isCopied,
   onEditSnippet,
   onToggleSelect,
   onCopySingle,
@@ -114,10 +122,10 @@ export const SnippetCard: React.FC<SnippetCardProps> = ({
               #{snippet.id}
             </span>
             <h3 className={`text-sm font-semibold text-slate-800 dark:text-slate-200 font-sans truncate ${snippet.isDeleted ? 'line-through text-slate-400 dark:text-slate-500' : ''}`}>
-              {highlightText(snippet.title, searchText)}
+              {highlightText(snippet.title, highlightRegex)}
             </h3>
             {snippet.isDeleted && (
-              <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-400 font-sans font-medium">
+              <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-400 font-sans font-medium">
                 削除済
               </span>
             )}
@@ -125,7 +133,7 @@ export const SnippetCard: React.FC<SnippetCardProps> = ({
 
           {/* 本文プレビュー */}
           <p className={`text-xs text-slate-500 dark:text-slate-400 line-clamp-1 font-mono ${snippet.isDeleted ? 'opacity-50' : ''}`}>
-            {highlightText(snippet.content, searchText)}
+            {highlightText(snippet.content, highlightRegex)}
           </p>
 
           {/* タグ一覧 */}
@@ -158,16 +166,16 @@ export const SnippetCard: React.FC<SnippetCardProps> = ({
           {/* コピーボタン */}
           <button
             onClick={(e) => onCopySingle(e, snippet)}
-            title={copiedId === snippet.id ? "コピー完了！" : "クリップボードへコピー"}
-            aria-label={copiedId === snippet.id ? "コピー完了" : "クリップボードへコピー"}
+            title={isCopied ? "コピー完了！" : "クリップボードへコピー"}
+            aria-label={isCopied ? "コピー完了" : "クリップボードへコピー"}
             className={`inline-flex items-center justify-center p-2 rounded-lg transition ${
-              copiedId === snippet.id
+              isCopied
                 ? 'bg-emerald-600 text-white shadow-sm'
                 : 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-400 hover:bg-indigo-600 dark:hover:bg-indigo-600 hover:text-white cursor-pointer'
             }`}
           >
-            {copiedId === snippet.id ? (
-              <Check className="w-4 h-4 animate-bounce" />
+            {isCopied ? (
+              <Check className="w-4 h-4" />
             ) : (
               <Copy className="w-4 h-4" />
             )}
@@ -206,6 +214,8 @@ export const SnippetCard: React.FC<SnippetCardProps> = ({
       </div>
     </div>
   );
-};
+});
+
+SnippetCard.displayName = 'SnippetCard';
 
 export default SnippetCard;

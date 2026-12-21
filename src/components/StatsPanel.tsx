@@ -6,6 +6,17 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Database, Zap, BarChart3, ShieldAlert, Sparkles } from 'lucide-react';
 import { Snippet, SnippetStats } from '../types';
+import { isTauriEnv, invokeCommand } from '../lib/tauri';
+
+const EMPTY_STATS: SnippetStats = {
+  totalCount: 0,
+  activeCount: 0,
+  deletedCount: 0,
+  totalCopies: 0,
+  totalSavedSec: 0,
+  kbSize: '0.00',
+  topSnippets: [],
+};
 
 /**
  * 性能メーター・アナリティクス画面コンポーネントのProps定義。
@@ -13,6 +24,8 @@ import { Snippet, SnippetStats } from '../types';
 interface StatsPanelProps {
   /** スニペット全件データ */
   snippets: Snippet[];
+  /** Rust バックエンドへの同期完了バージョン */
+  snippetsSyncVersion: number;
   /** ダミーデータ生成ハンドラー */
   onGenerateMock: (count: number) => void;
   /** ダミーデータクリーンアップハンドラー */
@@ -26,15 +39,18 @@ interface StatsPanelProps {
  */
 export default function StatsPanel({
   snippets,
+  snippetsSyncVersion,
   onGenerateMock,
   onClearMock,
   queryTimeMs,
 }: StatsPanelProps) {
+  const isTauri = useMemo(() => isTauriEnv(), []);
   const [benchmarking, setBenchmarking] = useState(false);
   const [benchTime, setBenchTime] = useState<number | null>(null);
 
-  // ブラウザ環境向けフォールバック計算
-  const fallbackStats = useMemo<SnippetStats>(() => {
+  // ブラウザ環境向けフォールバック計算（Tauri 環境では JS 側の二重計算を完全スキップ）
+  const fallbackStats = useMemo<SnippetStats | null>(() => {
+    if (isTauri) return null;
     const totalCount = snippets.length;
     const activeCount = snippets.filter(s => !s.isDeleted).length;
     const deletedCount = snippets.filter(s => s.isDeleted).length;
@@ -63,34 +79,32 @@ export default function StatsPanel({
       kbSize,
       topSnippets,
     };
-  }, [snippets]);
+  }, [isTauri, snippets]);
 
-  const [stats, setStats] = useState<SnippetStats>(fallbackStats);
+  const [stats, setStats] = useState<SnippetStats>(() => fallbackStats ?? EMPTY_STATS);
 
   useEffect(() => {
+    if (!isTauri) {
+      if (fallbackStats) setStats(fallbackStats);
+      return;
+    }
+
     let isMounted = true;
     const fetchStats = async () => {
-      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-        try {
-          const { invoke } = await import('@tauri-apps/api/core');
-          const res = await invoke<SnippetStats>('get_snippet_stats', { snippets });
-          if (isMounted) {
-            setStats(res);
-            return;
-          }
-        } catch (e) {
-          console.error('Failed to get snippet stats via Rust backend:', e);
+      try {
+        const res = await invokeCommand<SnippetStats>('get_snippet_stats');
+        if (isMounted) {
+          setStats(res);
         }
-      }
-      if (isMounted) {
-        setStats(fallbackStats);
+      } catch (e) {
+        console.error('Failed to get snippet stats via Rust backend:', e);
       }
     };
-    fetchStats();
+    void fetchStats();
     return () => {
       isMounted = false;
     };
-  }, [snippets, fallbackStats]);
+  }, [isTauri, snippetsSyncVersion, fallbackStats]);
 
   const formatSavedTime = (totalSeconds: number) => {
     const hours = Math.floor(totalSeconds / 3600);
@@ -108,10 +122,9 @@ export default function StatsPanel({
   // ベンチマーク機能: Rustバックエンドで100回試行平均を計測
   const runBenchmark = async () => {
     setBenchmarking(true);
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    if (isTauri) {
       try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        const res = await invoke<number>('benchmark_search', { snippets });
+        const res = await invokeCommand<number>('benchmark_search');
         setBenchTime(res);
         setBenchmarking(false);
         return;
@@ -223,7 +236,7 @@ export default function StatsPanel({
             {queryTimeMs < 0.1 ? '< 0.1' : queryTimeMs.toFixed(2)} <span className="text-sm font-normal text-slate-400">ms</span>
           </div>
           <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex items-center">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 mr-1.5 animate-pulse"></span>
+            <span className="w-2 h-2 rounded-full bg-emerald-500 mr-1.5"></span>
             超高速 (推奨: 16ms以内)
           </div>
         </div>

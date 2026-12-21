@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { ArrowLeft, Save, Trash2, RotateCcw, AlertTriangle, Plus, X, Calendar, Key, Lightbulb } from 'lucide-react';
-import { Snippet } from '../types';
+import { Snippet, SuggestedTag } from '../types';
+import { isTauriEnv, invokeCommand } from '../lib/tauri';
 
 // UPDATE 2026-06-30: タグ提案機能に必要な snippets リストを props に追加
 /**
@@ -110,8 +111,11 @@ export default function SnippetForm({
     return count;
   };
 
-  // 全スニペットにおける各タグの累積使用頻度（保有スニペット数）を計算
-  const tagFrequencyMap = React.useMemo(() => {
+  const isTauri = useMemo(() => isTauriEnv(), []);
+
+  // 全スニペットにおける各タグの累積使用頻度（保有スニペット数）を計算（Tauri 環境では Rust 側で計算）
+  const tagFrequencyMap = useMemo<Map<string, number>>(() => {
+    if (isTauri) return new Map<string, number>();
     const map = new Map<string, number>();
     (snippets || []).forEach(s => {
       (s.tags || []).forEach(t => {
@@ -119,46 +123,45 @@ export default function SnippetForm({
       });
     });
     return map;
-  }, [snippets]);
+  }, [snippets, isTauri]);
 
-  // 全ての定型文から既存の一意なタグを抽出
-  const allUniqueTags = Array.from(tagFrequencyMap.keys());
-
-  // すでに登録されているタグを除外
-  const filteredUniqueTags: string[] = (allUniqueTags as string[]).filter(tag => !tags.includes(tag));
-
-  // 各タグの出現回数を計測（タイトル重み2倍＋本文＋説明）および全体使用頻度
-  const scoredTags = filteredUniqueTags.map(tag => {
-    const titleScore = countOccurrences(title, tag) * 2;
-    const contentScore = countOccurrences(content, tag);
-    const descScore = countOccurrences(description, tag);
-    const textScore = titleScore + contentScore + descScore;
-    const frequency = tagFrequencyMap.get(tag) || 0;
-    return { tag, textScore, frequency, score: textScore > 0 ? textScore : frequency };
-  });
-
-  // テキスト一致（出現度）を最優先し、一致が無い場合は全体使用頻度が高い順（同点時は名前順）に最大5件動的提案
-  const fallbackSuggestedTags = React.useMemo(() => {
-    return [...scoredTags]
+  // テキスト一致（出現度）を最優先し、一致が無い場合は全体使用頻度が高い順（同点時は名前順）に最大5件動的提案（Web 環境のみ）
+  const fallbackSuggestedTags = useMemo<SuggestedTag[]>(() => {
+    if (isTauri) return [];
+    const filteredUniqueTags: string[] = (Array.from(tagFrequencyMap.keys()) as string[]).filter(
+      (tag: string) => !tags.includes(tag)
+    );
+    return filteredUniqueTags
+      .map((tag: string) => {
+        const titleScore = countOccurrences(title, tag) * 2;
+        const contentScore = countOccurrences(content, tag);
+        const descScore = countOccurrences(description, tag);
+        const textScore = titleScore + contentScore + descScore;
+        const frequency = tagFrequencyMap.get(tag) || 0;
+        return { tag, textScore, frequency, score: textScore > 0 ? textScore : frequency };
+      })
       .sort((a, b) => {
         if (b.textScore !== a.textScore) return b.textScore - a.textScore;
         if (b.frequency !== a.frequency) return b.frequency - a.frequency;
         return a.tag.localeCompare(b.tag);
       })
       .slice(0, 5)
-      .map(item => item.tag);
-  }, [scoredTags]);
+      .map(({ tag, score }) => ({ tag, score }));
+  }, [isTauri, tagFrequencyMap, tags, title, content, description]);
 
-  const [suggestedTags, setSuggestedTags] = useState<string[]>([]);
+  const [suggestedTags, setSuggestedTags] = useState<SuggestedTag[]>([]);
 
   useEffect(() => {
+    if (!isTauri) {
+      setSuggestedTags(fallbackSuggestedTags);
+      return;
+    }
+
     let isMounted = true;
-    const fetchSuggestions = async () => {
-      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    const timer = setTimeout(() => {
+      const fetchSuggestions = async () => {
         try {
-          const { invoke } = await import('@tauri-apps/api/core');
-          const res = await invoke<string[]>('suggest_tags_cmd', {
-            snippets,
+          const res = await invokeCommand<SuggestedTag[]>('suggest_tags_cmd', {
             title,
             content,
             description,
@@ -166,21 +169,19 @@ export default function SnippetForm({
           });
           if (isMounted) {
             setSuggestedTags(res);
-            return;
           }
         } catch (e) {
           console.error('Failed to suggest tags via Rust backend:', e);
         }
-      }
-      if (isMounted) {
-        setSuggestedTags(fallbackSuggestedTags);
-      }
-    };
-    fetchSuggestions();
+      };
+      void fetchSuggestions();
+    }, 150);
+
     return () => {
       isMounted = false;
+      clearTimeout(timer);
     };
-  }, [snippets, title, content, description, tags]);
+  }, [isTauri, title, content, description, tags, fallbackSuggestedTags]);
 
   // フォーム内容に変更があるか（未保存状態 isDirty）を判定
   const isDirty = React.useMemo(() => {
@@ -248,10 +249,10 @@ export default function SnippetForm({
     <div className="max-w-3xl mx-auto bg-white dark:bg-slate-900 rounded-xl border border-slate-100 dark:border-slate-800 shadow-sm overflow-hidden relative" id="snippet-form-root">
       {/* 未保存変更がある場合の離脱確認ダイアログモーダル */}
       {showUnsavedModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl max-w-sm w-full p-6 space-y-4 font-sans">
             <div className="flex items-center space-x-3 text-amber-500">
-              <AlertTriangle className="w-6 h-6 shrink-0 animate-bounce" />
+              <AlertTriangle className="w-6 h-6 shrink-0" />
               <h3 className="text-base font-bold text-slate-800 dark:text-slate-100">未保存の変更があります</h3>
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
@@ -315,7 +316,7 @@ export default function SnippetForm({
 
       <form onSubmit={handleSubmit} className="p-6 space-y-6">
         {error && (
-          <div className="p-3 bg-rose-600 border border-rose-700 text-white rounded-lg text-xs font-sans flex items-center space-x-2 animate-shake">
+          <div className="p-3 bg-rose-600 border border-rose-700 text-white rounded-lg text-xs font-sans flex items-center space-x-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>{error}</span>
           </div>
@@ -457,17 +458,17 @@ export default function SnippetForm({
                   <span>おすすめの既存タグ（入力内容の出現頻度分析）:</span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {suggestedTags.map(tag => (
+                  {suggestedTags.map(item => (
                     <button
-                      key={tag}
+                      key={item.tag}
                       type="button"
-                      onClick={() => handleAddSuggestedTag(tag)}
+                      onClick={() => handleAddSuggestedTag(item.tag)}
                       className="px-2.5 py-1 rounded-md text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-300 dark:hover:border-indigo-800 hover:bg-indigo-50/50 dark:hover:bg-indigo-950/30 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-300 transition duration-150 cursor-pointer flex items-center space-x-1 shadow-sm"
-                      title={`${tag} を追加する`}
+                      title={`${item.tag} を追加する`}
                     >
-                      <span>#{tag}</span>
+                      <span>#{item.tag}</span>
                       <span className="text-[10px] text-slate-400 font-mono">
-                        ({scoredTags.find(item => item.tag === tag)?.score})
+                        ({item.score})
                       </span>
                     </button>
                   ))}

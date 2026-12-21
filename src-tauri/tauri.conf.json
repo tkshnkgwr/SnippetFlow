@@ -19,7 +19,8 @@
         "fullscreen": false,
         "transparent": false,
         "alwaysOnTop": false,
-        "decorations": false
+        "decorations": false,
+        "visible": false
       }
     ],
     "security": {

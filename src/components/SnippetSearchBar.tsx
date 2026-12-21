@@ -164,7 +164,7 @@ export const SnippetSearchBar: React.FC<SnippetSearchBarProps> = ({
         >
           <span>すべて表示</span>
           {selectedTags.length > 0 && (
-            <span className="ml-1 text-[10px] px-1.5 py-0.2 bg-rose-500 text-white rounded-full font-bold">
+            <span className="ml-1 text-[10px] px-1.5 py-0.5 bg-rose-500 text-white rounded-full font-bold">
               リセット
             </span>
           )}

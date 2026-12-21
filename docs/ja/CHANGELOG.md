@@ -4,6 +4,24 @@
 
 プロジェクトのすべての重要な変更が本ファイルに記録されます。
 
+## [2.0.0] - 2026-12-21
+
+### Changed
+- **パフォーマンス・アーキテクチャ最適化 (`src-tauri/src/`, `src/`)**:
+  - Rust バックエンドに共有ステート `AppState` を導入し、検索・タグ提案・結合・統計・ベンチマークの IPC から全件 `snippets` の JSON 往復を廃止 (`lib.rs`, `storage.rs`, `operations.rs`)。
+  - Tauri 環境での JS / Rust 二重計算（`fallbackSearch`, `fallbackStats`, `fallbackSuggestedTags`）を完全スキップし、検索入力・タグ提案に 150ms、コピー回数更新時の `save_snippets` に 300ms デバウンス（終了時フラッシュ付き）を導入 (`SnippetList.tsx`, `StatsPanel.tsx`, `SnippetForm.tsx`, `useSnippets.ts`)。
+  - Tauri IPC・ウィンドウ操作を静的インポートの `src/lib/tauri.ts` へ共通化し、都度動的 `import()` を廃止。
+  - ツールチップ（`SnippetTooltip.tsx`）を `forwardRef` + `useImperativeHandle` の `translate3d` 直接更新へ分離し、`SnippetCard` の `React.memo` 化・`highlightRegex` メモ化・150件超時の軽量仮想スクロールを実装。
+  - 起動時ウィンドウを `visible: false` とし、初期データロード完了後に `show()` する表示制御を整備 (`tauri.conf.json`, `capabilities/default.json`, `useSnippets.ts`)。
+- **依存関係最新化・クリーンアップ (`Cargo.toml`, `Cargo.lock`, `package.json`, `src/`, `docs/`)**:
+  - `tauri` (`2.13.1`), `tauri-plugin-log` (`2.10.2`), `tauri-plugin-single-instance` (`2.5.5`), `rfd` (`0.18.0`), `chrono` (`0.4.46`), `common_lib` (`0.6.0`) を含む依存クレートを最新化。
+  - `DbSnippet` / `TauriSnippet` を単一の `Snippet` 構造体へ統合し、タグ提案を `common_lib::text::suggest_tags` ベースへ整理 (`models.rs`, `operations.rs`)。
+  - 未使用 IPC `is_storage_encrypted`、未使用型 `PerformanceStats`、不要な `backdrop-blur-*`・常時アニメーション・未定義 CSS クラス・外部 Google Fonts `@import`・`index.html` のテンプレート表記を削除。
+  - ビルド専用 npm パッケージを `devDependencies` へ移動し、`src-tauri/Cargo.toml` の未使用 `windows_desktop` feature を削除。
+  - `TODO.md`（日英）の Ver.2.0 軽量化・コード監査課題（全6項目）を完了へ更新。
+
+---
+
 ## [1.17.2] - 2026-11-20
 
 ### Fixed

@@ -1,4 +1,7 @@
-use crate::models::{SearchResult, SnippetStats, TauriSnippet, TopSnippet};
+use std::collections::HashMap;
+
+use crate::models::{SearchResult, Snippet, SnippetStats, SuggestedTag, TopSnippet};
+use crate::AppState;
 
 /// 2つのテキスト間で行単位の差分（LCS: 最長共通部分列）をRust側で高速計算して返します。
 ///
@@ -10,27 +13,19 @@ pub fn compute_snippet_diff(old_text: String, new_text: String) -> Vec<common_li
     common_lib::text::compute_diff(&old_text, &new_text)
 }
 
-/// スニペット全件に対し、キーワード検索・複数タグ絞り込み・論理削除フィルタ・ソートをRust側で超高速実行します。
-///
-/// # Arguments
-/// * snippets - 検索対象のスニペット一覧
-/// * search_text - 検索キーワード
-/// * selected_tags - 絞り込み対象のタグリスト（選択されたタグすべてを含むAND条件で一致）
-/// * show_deleted - 削除済みデータを含めるかどうかのフラグ
-/// * sort_criterion - 並び替えの基準 ("updated_at_desc", "updated_at_asc", "created_at_desc", "title_asc", "copy_count_desc")
-#[tauri::command]
-pub fn search_snippets(
-    snippets: Vec<TauriSnippet>,
-    search_text: String,
-    selected_tags: Vec<String>,
+/// 検索・フィルタリング・ソートの実処理（ステート非依存の純粋関数）。
+pub fn search_snippets_inner(
+    snippets: &[Snippet],
+    search_text: &str,
+    selected_tags: &[String],
     show_deleted: bool,
-    sort_criterion: String,
+    sort_criterion: &str,
 ) -> SearchResult {
     let start = std::time::Instant::now();
     let lower_search = search_text.trim().to_lowercase();
 
-    let mut filtered: Vec<TauriSnippet> = snippets
-        .into_iter()
+    let mut filtered: Vec<Snippet> = snippets
+        .iter()
         .filter(|s| {
             if s.is_deleted && !show_deleted {
                 return false;
@@ -61,6 +56,7 @@ pub fn search_snippets(
 
             true
         })
+        .cloned()
         .collect();
 
     filtered.sort_by(|a, b| {
@@ -70,7 +66,7 @@ pub fn search_snippets(
             return pin_b.cmp(&pin_a);
         }
 
-        match sort_criterion.as_str() {
+        match sort_criterion {
             "updated_at_asc" => a.updated_at.cmp(&b.updated_at),
             "created_at_desc" => b.created_at.cmp(&a.created_at),
             "title_asc" => a.title.cmp(&b.title),
@@ -86,27 +82,45 @@ pub fn search_snippets(
     }
 }
 
-/// 既存スニペットの全体使用頻度と入力テキストとの出現スコア（タイトル重み2倍）を合算し、
-/// 最適なおすすめタグ Top 5 をRust側で高速生成して返します。
+/// 共有ステート内のスニペット全件に対し、キーワード検索・複数タグ絞り込み・論理削除フィルタ・ソートをRust側で超高速実行します。
 ///
 /// # Arguments
-/// * `snippets` - スニペットデータ全件
-/// * `title` - 入力・編集中のタイトル
-/// * `content` - 入力・編集中の本文
-/// * `description` - 入力・編集中の説明文
-/// * `current_tags` - 現在すでに登録されているタグ（候補から除外）
+/// * `search_text` - 検索キーワード
+/// * `selected_tags` - 絞り込み対象のタグリスト（選択されたタグすべてを含むAND条件で一致）
+/// * `show_deleted` - 削除済みデータを含めるかどうかのフラグ
+/// * `sort_criterion` - 並び替えの基準 ("updated_at_desc", "updated_at_asc", "created_at_desc", "title_asc", "copy_count_desc")
 #[tauri::command]
-pub fn suggest_tags_cmd(
-    snippets: Vec<TauriSnippet>,
-    title: String,
-    content: String,
-    description: String,
-    current_tags: Vec<String>,
-) -> Vec<String> {
-    use std::collections::HashMap;
+pub fn search_snippets(
+    state: tauri::State<'_, AppState>,
+    search_text: String,
+    selected_tags: Vec<String>,
+    show_deleted: bool,
+    sort_criterion: String,
+) -> Result<SearchResult, String> {
+    let guard = state
+        .snippets
+        .lock()
+        .map_err(|e| format!("ステートのロックに失敗: {e}"))?;
+    Ok(search_snippets_inner(
+        &guard,
+        &search_text,
+        &selected_tags,
+        show_deleted,
+        &sort_criterion,
+    ))
+}
 
+/// タグ提案の実処理（`common_lib::text::suggest_tags` でテキスト一致スコアを計算し、
+/// 5件未満の場合は全体使用頻度順で補完して返します）。
+pub fn suggest_tags_inner(
+    snippets: &[Snippet],
+    title: &str,
+    content: &str,
+    description: &str,
+    current_tags: &[String],
+) -> Vec<SuggestedTag> {
     let mut frequency_map: HashMap<String, usize> = HashMap::new();
-    for s in &snippets {
+    for s in snippets {
         for t in &s.tags {
             if !t.is_empty() {
                 *frequency_map.entry(t.clone()).or_insert(0) += 1;
@@ -116,68 +130,106 @@ pub fn suggest_tags_cmd(
 
     let all_candidates: Vec<String> = frequency_map.keys().cloned().collect();
 
-    let mut scored: Vec<(String, usize, usize)> = all_candidates
-        .into_iter()
-        .filter(|t| !current_tags.contains(t))
-        .map(|tag| {
-            let lower_tag = tag.to_lowercase();
-            let mut text_score = 0;
-            text_score += common_lib::text::count_occurrences(&title, &lower_tag) * 2;
-            text_score += common_lib::text::count_occurrences(&content, &lower_tag);
-            text_score += common_lib::text::count_occurrences(&description, &lower_tag);
-            let freq = *frequency_map.get(&tag).unwrap_or(&0);
-            (tag, text_score, freq)
-        })
-        .collect();
+    // common_lib のテキスト一致スコア計算を利用（タイトル重み2倍＋本文＋説明）
+    let mut result: Vec<SuggestedTag> =
+        common_lib::text::suggest_tags(title, content, description, &all_candidates, current_tags)
+            .into_iter()
+            .map(|(tag, score)| SuggestedTag { tag, score })
+            .collect();
 
-    scored.sort_by(|a, b| {
-        if b.1 != a.1 {
-            b.1.cmp(&a.1)
-        } else if b.2 != a.2 {
-            b.2.cmp(&a.2)
-        } else {
-            a.0.cmp(&b.0)
+    // 一致数が5件に満たない場合、全体使用頻度順（同点時は名前昇順）で補完
+    if result.len() < 5 {
+        let mut fallback_candidates: Vec<(String, usize)> = frequency_map
+            .into_iter()
+            .filter(|(tag, _)| {
+                !current_tags.contains(tag) && !result.iter().any(|existing| &existing.tag == tag)
+            })
+            .collect();
+
+        fallback_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let remaining = 5 - result.len();
+        for (tag, freq) in fallback_candidates.into_iter().take(remaining) {
+            result.push(SuggestedTag { tag, score: freq });
         }
-    });
+    }
 
-    scored.truncate(5);
-    scored.into_iter().map(|(tag, _, _)| tag).collect()
+    result
 }
 
-/// 選択されたスニペットを順序通りに抽出して指定区切り文字でRust側で超高速結合します。
+/// 既存スニペットの全体使用頻度と入力テキストとの出現スコア（タイトル重み2倍）を合算し、
+/// 最適なおすすめタグ Top 5 をRust側で高速生成して返します。
 ///
 /// # Arguments
-/// * snippets - 定型文全件データ
-/// * ordered_ids - 結合するスニペットIDの順序配列
-/// * separator - 結合時の区切り文字列
+/// * `title` - 入力・編集中のタイトル
+/// * `content` - 入力・編集中の本文
+/// * `description` - 入力・編集中の説明文
+/// * `current_tags` - 現在すでに登録されているタグ（候補から除外）
 #[tauri::command]
-pub fn merge_snippets(
-    snippets: Vec<TauriSnippet>,
-    ordered_ids: Vec<usize>,
-    separator: String,
-) -> String {
-    use std::collections::HashMap;
+pub fn suggest_tags_cmd(
+    state: tauri::State<'_, AppState>,
+    title: String,
+    content: String,
+    description: String,
+    current_tags: Vec<String>,
+) -> Result<Vec<SuggestedTag>, String> {
+    let guard = state
+        .snippets
+        .lock()
+        .map_err(|e| format!("ステートのロックに失敗: {e}"))?;
+    Ok(suggest_tags_inner(
+        &guard,
+        &title,
+        &content,
+        &description,
+        &current_tags,
+    ))
+}
 
+/// スニペット結合の実処理（ステート非依存の純粋関数）。
+pub fn merge_snippets_inner(
+    snippets: &[Snippet],
+    ordered_ids: &[usize],
+    separator: &str,
+) -> String {
     let snippet_map: HashMap<usize, &str> = snippets
         .iter()
         .map(|item| (item.id, item.content.as_str()))
         .collect();
     let mut selected_contents = Vec::with_capacity(ordered_ids.len());
     for id in ordered_ids {
-        if let Some(&content) = snippet_map.get(&id) {
+        if let Some(&content) = snippet_map.get(id) {
             selected_contents.push(content);
         }
     }
-    selected_contents.join(&separator)
+    selected_contents.join(separator)
+}
+
+/// 選択されたスニペットを順序通りに抽出して指定区切り文字でRust側で超高速結合します。
+///
+/// # Arguments
+/// * `ordered_ids` - 結合するスニペットIDの順序配列
+/// * `separator` - 結合時の区切り文字列
+#[tauri::command]
+pub fn merge_snippets(
+    state: tauri::State<'_, AppState>,
+    ordered_ids: Vec<usize>,
+    separator: String,
+) -> Result<String, String> {
+    let guard = state
+        .snippets
+        .lock()
+        .map_err(|e| format!("ステートのロックに失敗: {e}"))?;
+    Ok(merge_snippets_inner(&guard, &ordered_ids, &separator))
 }
 
 /// 大量負荷検証用のモックスニペットデータをRust側で超高速生成して返します。
 ///
 /// # Arguments
-/// * count - 生成するスニペットの件数
-/// * start_id - 生成開始ID番号
+/// * `count` - 生成するスニペットの件数
+/// * `start_id` - 生成開始ID番号
 #[tauri::command]
-pub fn generate_mock_snippets(count: usize, start_id: usize) -> Vec<TauriSnippet> {
+pub fn generate_mock_snippets(count: usize, start_id: usize) -> Vec<Snippet> {
     let base_tags = [
         "ビジネス",
         "開発",
@@ -225,7 +277,7 @@ pub fn generate_mock_snippets(count: usize, start_id: usize) -> Vec<TauriSnippet
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
 
-        mock_data.push(TauriSnippet {
+        mock_data.push(Snippet {
             id: start_id.saturating_add(i),
             title: format!("{} #{}", tpl.0, i.saturating_add(1)),
             content: format!(
@@ -252,12 +304,8 @@ pub fn generate_mock_snippets(count: usize, start_id: usize) -> Vec<TauriSnippet
     mock_data
 }
 
-/// スニペット全件データから統計・アナリティクス情報および概算ファイルサイズをRust側で高速集計して返します。
-///
-/// # Arguments
-/// * snippets - スニペット全件データ
-#[tauri::command]
-pub fn get_snippet_stats(snippets: Vec<TauriSnippet>) -> SnippetStats {
+/// 統計情報集計の実処理（ステート非依存の純粋関数）。
+pub fn get_snippet_stats_inner(snippets: &[Snippet]) -> SnippetStats {
     let total_count = snippets.len();
     let mut active_count = 0;
     let mut deleted_count = 0;
@@ -266,7 +314,7 @@ pub fn get_snippet_stats(snippets: Vec<TauriSnippet>) -> SnippetStats {
 
     let mut copied_snippets: Vec<TopSnippet> = Vec::new();
 
-    for s in &snippets {
+    for s in snippets {
         if s.is_deleted {
             deleted_count += 1;
         } else {
@@ -289,7 +337,7 @@ pub fn get_snippet_stats(snippets: Vec<TauriSnippet>) -> SnippetStats {
     copied_snippets.truncate(3);
 
     // 概算ファイルサイズ（KB）の算出
-    let serialized_size = serde_json::to_string(&snippets)
+    let serialized_size = serde_json::to_string(snippets)
         .map(|s| s.len())
         .unwrap_or(0);
     let kb_size = format!("{:.2}", (serialized_size as f64) / 1024.0);
@@ -305,12 +353,18 @@ pub fn get_snippet_stats(snippets: Vec<TauriSnippet>) -> SnippetStats {
     }
 }
 
-/// 検索処理のシミュレーションを100回実行し、平均実行速度（ミリ秒）をRust側で正確に計測して返します。
-///
-/// # Arguments
-/// * snippets - 検索対象のスニペット一覧
+/// 共有ステートのスニペット全件データから統計・アナリティクス情報および概算ファイルサイズをRust側で高速集計して返します。
 #[tauri::command]
-pub fn benchmark_search(snippets: Vec<TauriSnippet>) -> f64 {
+pub fn get_snippet_stats(state: tauri::State<'_, AppState>) -> Result<SnippetStats, String> {
+    let guard = state
+        .snippets
+        .lock()
+        .map_err(|e| format!("ステートのロックに失敗: {e}"))?;
+    Ok(get_snippet_stats_inner(&guard))
+}
+
+/// 検索ベンチマークの実処理（ステート非依存の純粋関数）。
+pub fn benchmark_search_inner(snippets: &[Snippet]) -> f64 {
     let start = std::time::Instant::now();
     for _ in 0..100 {
         let _ = snippets
@@ -329,6 +383,16 @@ pub fn benchmark_search(snippets: Vec<TauriSnippet>) -> f64 {
     (elapsed / 100.0 * 10000.0).round() / 10000.0
 }
 
+/// 検索処理のシミュレーションを100回実行し、平均実行速度（ミリ秒）をRust側で正確に計測して返します。
+#[tauri::command]
+pub fn benchmark_search(state: tauri::State<'_, AppState>) -> Result<f64, String> {
+    let guard = state
+        .snippets
+        .lock()
+        .map_err(|e| format!("ステートのロックに失敗: {e}"))?;
+    Ok(benchmark_search_inner(&guard))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,7 +405,7 @@ mod tests {
 
     #[test]
     fn test_search_snippets_cmd() {
-        let sample_a = TauriSnippet {
+        let sample_a = Snippet {
             id: 1,
             title: "Rust Guide".to_string(),
             content: "Hello Rust".to_string(),
@@ -355,7 +419,7 @@ mod tests {
             copy_count: 10,
             saved_time_sec: 100,
         };
-        let sample_b = TauriSnippet {
+        let sample_b = Snippet {
             id: 2,
             title: "JS Note".to_string(),
             content: "Hello JS".to_string(),
@@ -371,43 +435,26 @@ mod tests {
         };
 
         let snippets = vec![sample_a, sample_b];
-        let res = search_snippets(
-            snippets.clone(),
-            "rust".to_string(),
-            vec![],
-            false,
-            "updated_at_desc".to_string(),
-        );
+        let res = search_snippets_inner(&snippets, "rust", &[], false, "updated_at_desc");
 
         assert_eq!(res.filtered_snippets.len(), 1);
         assert_eq!(res.filtered_snippets[0].id, 1);
 
-        let res_pin = search_snippets(
-            snippets.clone(),
-            "".to_string(),
-            vec![],
-            false,
-            "updated_at_asc".to_string(),
-        );
+        let res_pin = search_snippets_inner(&snippets, "", &[], false, "updated_at_asc");
 
         // ピン留めされた ID: 2 がソート順（updated_at_asc）に関わらず最上位に優先される
         assert_eq!(res_pin.filtered_snippets[0].id, 2);
 
         // 複数タグ選択時のAND条件検証
-        let res_and = search_snippets(
-            snippets,
-            "".to_string(),
-            vec!["mail".to_string(), "rust".to_string()],
-            false,
-            "updated_at_desc".to_string(),
-        );
+        let selected = vec!["mail".to_string(), "rust".to_string()];
+        let res_and = search_snippets_inner(&snippets, "", &selected, false, "updated_at_desc");
         assert_eq!(res_and.filtered_snippets.len(), 1);
         assert_eq!(res_and.filtered_snippets[0].id, 1);
     }
 
     #[test]
     fn test_search_snippets_show_deleted_filter() {
-        let active_snippet = TauriSnippet {
+        let active_snippet = Snippet {
             id: 1,
             title: "Active".to_string(),
             content: "Active".to_string(),
@@ -421,7 +468,7 @@ mod tests {
             copy_count: 0,
             saved_time_sec: 0,
         };
-        let deleted_snippet = TauriSnippet {
+        let deleted_snippet = Snippet {
             id: 2,
             title: "Deleted".to_string(),
             content: "Deleted".to_string(),
@@ -438,28 +485,16 @@ mod tests {
 
         let snippets = vec![active_snippet, deleted_snippet];
 
-        let hide_del = search_snippets(
-            snippets.clone(),
-            "".to_string(),
-            vec![],
-            false,
-            "updated_at_desc".to_string(),
-        );
+        let hide_del = search_snippets_inner(&snippets, "", &[], false, "updated_at_desc");
         assert_eq!(hide_del.filtered_snippets.len(), 1);
 
-        let show_del = search_snippets(
-            snippets,
-            "".to_string(),
-            vec![],
-            true,
-            "updated_at_desc".to_string(),
-        );
+        let show_del = search_snippets_inner(&snippets, "", &[], true, "updated_at_desc");
         assert_eq!(show_del.filtered_snippets.len(), 2);
     }
 
     #[test]
     fn test_suggest_tags_cmd() {
-        let snippet = TauriSnippet {
+        let snippet = Snippet {
             id: 1,
             title: "Business Email".to_string(),
             content: "Content".to_string(),
@@ -473,22 +508,41 @@ mod tests {
             copy_count: 0,
             saved_time_sec: 0,
         };
+        let snippet2 = Snippet {
+            id: 2,
+            title: "Note".to_string(),
+            content: "Memo".to_string(),
+            description: "".to_string(),
+            created_at: "".to_string(),
+            updated_at: "".to_string(),
+            deleted_at: None,
+            is_deleted: false,
+            tags: vec!["fallback".to_string()],
+            is_pinned: false,
+            copy_count: 0,
+            saved_time_sec: 0,
+        };
 
-        let suggestions = suggest_tags_cmd(
-            vec![snippet],
-            "Business Meeting".to_string(),
-            "".to_string(),
-            "".to_string(),
-            vec!["email".to_string()],
+        let suggestions = suggest_tags_inner(
+            &[snippet, snippet2],
+            "Business Meeting",
+            "",
+            "",
+            &["email".to_string()],
         );
 
-        assert!(suggestions.contains(&"business".to_string()));
-        assert!(!suggestions.contains(&"email".to_string()));
+        assert!(suggestions
+            .iter()
+            .any(|s| s.tag == "business" && s.score == 2));
+        assert!(suggestions
+            .iter()
+            .any(|s| s.tag == "fallback" && s.score == 1));
+        assert!(!suggestions.iter().any(|s| s.tag == "email"));
     }
 
     #[test]
     fn test_merge_snippets_cmd() {
-        let snippet_a = TauriSnippet {
+        let snippet_a = Snippet {
             id: 1,
             title: "Part1".to_string(),
             content: "Hello".to_string(),
@@ -502,7 +556,7 @@ mod tests {
             copy_count: 0,
             saved_time_sec: 0,
         };
-        let snippet_b = TauriSnippet {
+        let snippet_b = Snippet {
             id: 2,
             title: "Part2".to_string(),
             content: "World".to_string(),
@@ -517,11 +571,7 @@ mod tests {
             saved_time_sec: 0,
         };
 
-        let merged = merge_snippets(
-            vec![snippet_a, snippet_b],
-            vec![2, 1],
-            "\n---\n".to_string(),
-        );
+        let merged = merge_snippets_inner(&[snippet_a, snippet_b], &[2, 1], "\n---\n");
         assert_eq!(merged, "World\n---\nHello");
     }
 
@@ -537,7 +587,7 @@ mod tests {
 
     #[test]
     fn test_get_snippet_stats_cmd() {
-        let snippet_a = TauriSnippet {
+        let snippet_a = Snippet {
             id: 1,
             title: "Item A".to_string(),
             content: "AAA".to_string(),
@@ -551,7 +601,7 @@ mod tests {
             copy_count: 10,
             saved_time_sec: 100,
         };
-        let snippet_b = TauriSnippet {
+        let snippet_b = Snippet {
             id: 2,
             title: "Item B".to_string(),
             content: "BBB".to_string(),
@@ -566,7 +616,7 @@ mod tests {
             saved_time_sec: 50,
         };
 
-        let stats = get_snippet_stats(vec![snippet_a, snippet_b]);
+        let stats = get_snippet_stats_inner(&[snippet_a, snippet_b]);
         assert_eq!(stats.total_count, 2);
         assert_eq!(stats.active_count, 1);
         assert_eq!(stats.deleted_count, 1);
@@ -580,7 +630,7 @@ mod tests {
     #[test]
     fn test_benchmark_search_cmd() {
         let mocks = generate_mock_snippets(50, 2000);
-        let time_ms = benchmark_search(mocks);
+        let time_ms = benchmark_search_inner(&mocks);
         assert!(time_ms >= 0.0);
     }
 }

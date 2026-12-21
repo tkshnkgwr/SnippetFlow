@@ -2,7 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use tauri::Manager;
 
-use crate::models::{DbSnippet, TauriSnippet};
+use crate::models::Snippet;
+use crate::AppState;
 
 fn append_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
     let mut os_str = path.as_os_str().to_os_string();
@@ -84,10 +85,13 @@ pub fn get_storage_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(data_dir.join("snippets.json"))
 }
 
-/// ローカルストレージ（snippets.json）からスニペット一覧を読み込みます。
+/// ローカルストレージ（snippets.json）からスニペット一覧を読み込み、共有ステートへ格納して返します。
 /// 暗号化されている場合は透過的に復号し、存在しない/破損時はデフォルトサンプルを復元生成します。
 #[tauri::command]
-pub fn load_snippets(app: tauri::AppHandle) -> Result<Vec<TauriSnippet>, String> {
+pub fn load_snippets(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<Snippet>, String> {
     let path = get_storage_path(&app)?;
 
     if let Ok(file_content) = fs::read_to_string(&path) {
@@ -99,10 +103,13 @@ pub fn load_snippets(app: tauri::AppHandle) -> Result<Vec<TauriSnippet>, String>
         };
 
         if let Some(valid_json) = json_content {
-            if let Ok(db_snippets) = serde_json::from_str::<Vec<DbSnippet>>(&valid_json) {
-                let tauri_snippets: Vec<TauriSnippet> =
-                    db_snippets.into_iter().map(TauriSnippet::from).collect();
-                return Ok(tauri_snippets);
+            if let Ok(snippets) = serde_json::from_str::<Vec<Snippet>>(&valid_json) {
+                let mut guard = state
+                    .snippets
+                    .lock()
+                    .map_err(|e| format!("ステートのロックに失敗: {e}"))?;
+                *guard = snippets.clone();
+                return Ok(snippets);
             }
         }
 
@@ -114,7 +121,7 @@ pub fn load_snippets(app: tauri::AppHandle) -> Result<Vec<TauriSnippet>, String>
     // ファイルが存在しない、またはパースエラーの場合、初期のデフォルトデータを生成して保存
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let samples = vec![
-        DbSnippet {
+        Snippet {
             id: 1001,
             title: "ビジネスメール：打ち合わせ日程調整".to_string(),
             content: "〇〇株式会社\n〇〇様\n\nいつもお世話になっております。\n株式会社△△の [あなたの名前] です。\n\n先日に引き続き、新しいプロジェクトに関するお打ち合わせの日程を調整したくご連絡いたしました。\n\n恐れ入りますが、以下の候補日の中でご都合の良い日時がございましたら、ご教示いただけますと幸いです。\n\n【候補日程】\n1. 〇月〇日(月) 10:00 - 12:00\n2. 〇月〇日(水) 13:00 - 15:00\n3. 〇月〇日(金) 15:00 - 17:00\n\n上記以外でのご希望がございましたら、お気軽にお申し付けください。\n何卒よろしくお願い申し上げます。".to_string(),
@@ -128,7 +135,7 @@ pub fn load_snippets(app: tauri::AppHandle) -> Result<Vec<TauriSnippet>, String>
             copy_count: 0,
             saved_time_sec: 0,
         },
-        DbSnippet {
+        Snippet {
             id: 1002,
             title: "ビジネスメール：お礼とお見積り送付".to_string(),
             content: "〇〇株式会社\n〇〇様\n\n平素は格別のご高配を賜り、厚く御礼申し上げます。\n株式会社△△の [あなたの名前] です。\n\n本日はお忙しい中、貴重なお時間をいただき誠にありがとうございました。\n本日ご相談いただきました内容に基づき、お見積書を添付にて送付いたします。\n\n【添付内容】\n・御見積書_〇〇プロジェクト_20260630.pdf\n\n【お見積り概要】\n・総額：￥〇〇,〇〇〇 (税別)\n・納期：〇月〇日まで\n\nご不明な点や、調整のご要望などがございましたら、どうぞお気軽にお問い合わせください。\nご検討のほど、何卒よろしくお願い申し上げます。".to_string(),
@@ -148,11 +155,17 @@ pub fn load_snippets(app: tauri::AppHandle) -> Result<Vec<TauriSnippet>, String>
         let _ = atomic_write(&path, &json);
     }
 
-    let tauri_snippets = samples.into_iter().map(TauriSnippet::from).collect();
-    Ok(tauri_snippets)
+    let mut guard = state
+        .snippets
+        .lock()
+        .map_err(|e| format!("ステートのロックに失敗: {e}"))?;
+    *guard = samples.clone();
+
+    Ok(samples)
 }
 
-/// スニペット全件データをアトミックに保存します。必要に応じて暗号化保存を適用します。
+/// スニペット全件データを共有ステートに反映した上でアトミック保存します。
+/// 必要に応じて暗号化保存を適用します。
 ///
 /// # Arguments
 /// * `snippets` - 保存するスニペット配列
@@ -160,12 +173,20 @@ pub fn load_snippets(app: tauri::AppHandle) -> Result<Vec<TauriSnippet>, String>
 #[tauri::command]
 pub fn save_snippets(
     app: tauri::AppHandle,
-    snippets: Vec<TauriSnippet>,
+    state: tauri::State<'_, AppState>,
+    snippets: Vec<Snippet>,
     encrypt: Option<bool>,
 ) -> Result<(), String> {
+    {
+        let mut guard = state
+            .snippets
+            .lock()
+            .map_err(|e| format!("ステートのロックに失敗: {e}"))?;
+        *guard = snippets.clone();
+    }
+
     let path = get_storage_path(&app)?;
-    let db_snippets: Vec<DbSnippet> = snippets.into_iter().map(DbSnippet::from).collect();
-    let json = serde_json::to_string_pretty(&db_snippets).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&snippets).map_err(|e| e.to_string())?;
 
     let should_encrypt = match encrypt {
         Some(val) => val,
@@ -185,17 +206,6 @@ pub fn save_snippets(
     };
 
     atomic_write(&path, &content_to_save)
-}
-
-/// 現在の snippets.json が暗号化保存されているかを判定して返します。
-#[tauri::command]
-pub fn is_storage_encrypted(app: tauri::AppHandle) -> Result<bool, String> {
-    let path = get_storage_path(&app)?;
-    if let Ok(content) = fs::read_to_string(&path) {
-        Ok(common_lib::crypto::is_encrypted(&content))
-    } else {
-        Ok(false)
-    }
 }
 
 /// OSネイティブの保存ダイアログを表示し、スニペットのJSONデータをローカルファイルへ保存します。

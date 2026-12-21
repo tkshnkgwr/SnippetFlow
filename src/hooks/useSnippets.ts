@@ -1,6 +1,13 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Snippet, ActiveTab, SortCriterion } from '../types';
 import { DEFAULT_SNIPPETS, generateMockSnippets } from '../utils';
+import {
+  isTauriEnv,
+  invokeCommand,
+  showMainWindow,
+  minimizeMainWindow,
+  closeMainWindow,
+} from '../lib/tauri';
 
 /**
  * アプリ内通知トーストの通知要素構造。
@@ -22,8 +29,76 @@ export type ThemeMode = 'light' | 'dark' | 'system';
  * @returns スニペット操作用ステートおよびアクション関数オブジェクト
  */
 export function useSnippets() {
-  const [isTauri] = useState(() => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window);
+  const [isTauri] = useState(() => isTauriEnv());
   const [isLoaded, setIsLoaded] = useState(false);
+  const [snippetsSyncVersion, setSnippetsSyncVersion] = useState(0);
+
+  const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSnippetsRef = useRef<Snippet[] | null>(null);
+  const debounceNextSaveRef = useRef(false);
+  const skipNextSaveRef = useRef(false);
+
+  const addToast = useCallback((message: string, type: 'success' | 'info' | 'error' = 'success') => {
+    const id = Math.random().toString(36).slice(2, 11);
+    setToasts(prev => [...prev, { id, message, type }]);
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(timer);
+      setToasts(prev => prev.filter(t => t.id !== id));
+    }, 3500);
+    toastTimersRef.current.add(timer);
+  }, []);
+
+  const persistSnippets = useCallback(
+    async (data: Snippet[]) => {
+      if (isTauri) {
+        try {
+          await invokeCommand('save_snippets', { snippets: data, encrypt: true });
+          setSnippetsSyncVersion(v => v + 1);
+        } catch (e) {
+          console.error('Failed to save snippets to Rust backend:', e);
+          addToast('バックエンドへのデータ保存に失敗しました。', 'error');
+        }
+      } else {
+        localStorage.setItem('snippets_db', JSON.stringify(data));
+      }
+    },
+    [isTauri, addToast]
+  );
+
+  const flushPendingSave = useCallback(async () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const pending = pendingSnippetsRef.current;
+    pendingSnippetsRef.current = null;
+    if (pending) {
+      await persistSnippets(pending);
+    }
+  }, [persistSnippets]);
+
+  // アンマウント時のタイマー掃除と保留保存のフラッシュ
+  useEffect(() => {
+    const toastTimers = toastTimersRef.current;
+    return () => {
+      toastTimers.forEach(timer => clearTimeout(timer));
+      toastTimers.clear();
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const pending = pendingSnippetsRef.current;
+      pendingSnippetsRef.current = null;
+      if (pending) {
+        if (isTauri) {
+          void invokeCommand('save_snippets', { snippets: pending, encrypt: true });
+        } else {
+          localStorage.setItem('snippets_db', JSON.stringify(pending));
+        }
+      }
+    };
+  }, [isTauri]);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     try {
@@ -39,7 +114,7 @@ export function useSnippets() {
 
   useEffect(() => {
     localStorage.setItem('theme_mode', themeMode);
-    
+
     const applyTheme = () => {
       let isDark = false;
       if (themeMode === 'dark') {
@@ -76,15 +151,16 @@ export function useSnippets() {
 
   const [snippets, setSnippets] = useState<Snippet[]>(DEFAULT_SNIPPETS);
 
-  // 起動時のJSONロード処理
+  // 起動時のJSONロード処理と初期化完了後のウィンドウ表示
   useEffect(() => {
     const loadInitialData = async () => {
       if (isTauri) {
         try {
-          const { invoke } = await import('@tauri-apps/api/core');
-          const data = await invoke<Snippet[]>('load_snippets');
+          const data = await invokeCommand<Snippet[]>('load_snippets');
           if (Array.isArray(data)) {
+            skipNextSaveRef.current = true;
             setSnippets(data);
+            setSnippetsSyncVersion(v => v + 1);
           }
         } catch (e) {
           console.error('Failed to load snippets from Rust backend:', e);
@@ -96,6 +172,7 @@ export function useSnippets() {
           if (saved) {
             const parsed = JSON.parse(saved);
             if (Array.isArray(parsed) && parsed.length > 0) {
+              skipNextSaveRef.current = true;
               setSnippets(parsed);
               setIsLoaded(true);
               return;
@@ -104,34 +181,48 @@ export function useSnippets() {
         } catch (e) {
           console.error('Failed to load snippets database from localStorage:', e);
         }
+        skipNextSaveRef.current = true;
         setSnippets(DEFAULT_SNIPPETS);
       }
       setIsLoaded(true);
+      await showMainWindow();
     };
 
-    loadInitialData();
-  }, [isTauri]);
+    void loadInitialData();
+  }, [isTauri, addToast]);
 
-  // JSON保存処理
+  // JSON保存処理（コピー回数更新時のみ300msデバウンス、構造変更は即時同期保存）
   useEffect(() => {
     if (!isLoaded) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
 
-    const saveData = async () => {
-      if (isTauri) {
-        try {
-          const { invoke } = await import('@tauri-apps/api/core');
-          await invoke('save_snippets', { snippets, encrypt: true });
-        } catch (e) {
-          console.error('Failed to save snippets to Rust backend:', e);
-          addToast('バックエンドへのデータ保存に失敗しました。', 'error');
-        }
-      } else {
-        localStorage.setItem('snippets_db', JSON.stringify(snippets));
+    if (debounceNextSaveRef.current) {
+      debounceNextSaveRef.current = false;
+      pendingSnippetsRef.current = snippets;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
       }
-    };
+      saveTimerRef.current = setTimeout(() => {
+        saveTimerRef.current = null;
+        const data = pendingSnippetsRef.current;
+        pendingSnippetsRef.current = null;
+        if (data) {
+          void persistSnippets(data);
+        }
+      }, 300);
+      return;
+    }
 
-    saveData();
-  }, [snippets, isLoaded, isTauri]);
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    pendingSnippetsRef.current = null;
+    void persistSnippets(snippets);
+  }, [snippets, isLoaded, persistSnippets]);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('list');
   const [selectedSnippetId, setSelectedSnippetId] = useState<number | undefined>(undefined);
@@ -154,85 +245,75 @@ export function useSnippets() {
   const [queryTimeMs, setQueryTimeMs] = useState<number>(0);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
-  const addToast = (message: string, type: 'success' | 'info' | 'error' = 'success') => {
-    const id = Math.random().toString(36).slice(2, 11);
-    setToasts(prev => [...prev, { id, message, type }]);
-    setTimeout(() => {
-      setToasts(prev => prev.filter(t => t.id !== id));
-    }, 3500);
-  };
+  const handleCloseApp = useCallback(async () => {
+    await flushPendingSave();
+    await closeMainWindow();
+  }, [flushPendingSave]);
 
-  const handleCloseApp = async () => {
-    try {
-      const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
-      getCurrentWebviewWindow().close();
-    } catch (e) {
-      console.error('Failed to close window via Tauri API:', e);
-    }
-  };
+  const handleMinimizeApp = useCallback(async () => {
+    await minimizeMainWindow();
+  }, []);
 
-  const handleMinimizeApp = async () => {
-    try {
-      const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
-      getCurrentWebviewWindow().minimize();
-    } catch (e) {
-      console.error('Failed to minimize window via Tauri API:', e);
-    }
-  };
+  const nextId = useMemo(
+    () => snippets.reduce((max, s) => Math.max(max, s.id), 1000) + 1,
+    [snippets]
+  );
 
-  const nextId = snippets.reduce((max, s) => Math.max(max, s.id), 1000) + 1;
-
-  const handleCopyText = async (text: string, label: string, id?: number | number[]) => {
-    let success = false;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-        success = true;
-      }
-    } catch (err) {
-      console.warn('Modern Clipboard API failed, attempting fallback.', err);
-    }
-
-    if (!success) {
-      const textarea = document.createElement('textarea');
-      textarea.value = text;
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.focus();
-      textarea.select();
+  const handleCopyText = useCallback(
+    async (text: string, label: string, id?: number | number[]) => {
+      let success = false;
       try {
-        success = document.execCommand('copy');
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          success = true;
+        }
       } catch (err) {
-        console.error('Fallback clipboard copy failed:', err);
+        console.warn('Modern Clipboard API failed, attempting fallback.', err);
       }
-      textarea.remove();
-    }
 
-    if (success) {
-      addToast(`「${label.length > 15 ? label.slice(0, 15) + '...' : label}」をクリップボードにコピーしました！`, 'success');
-      
-      if (id !== undefined) {
-        const ids = Array.isArray(id) ? id : [id];
-        setSnippets(prev =>
-          prev.map(item => {
-            if (ids.includes(item.id)) {
-              const charCount = item.content.length;
-              const savedSec = Math.round(charCount * 0.3);
-              return {
-                ...item,
-                copyCount: (item.copyCount || 0) + 1,
-                savedTimeSec: (item.savedTimeSec || 0) + savedSec,
-              };
-            }
-            return item;
-          })
-        );
+      if (!success) {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        try {
+          success = document.execCommand('copy');
+        } catch (err) {
+          console.error('Fallback clipboard copy failed:', err);
+        }
+        textarea.remove();
       }
-    } else {
-      addToast('コピーに失敗しました。ブラウザのアクセス権限を確認してください。', 'error');
-    }
-  };
+
+      if (success) {
+        addToast(`「${label.length > 15 ? label.slice(0, 15) + '...' : label}」をクリップボードにコピーしました！`, 'success');
+
+        if (id !== undefined) {
+          const ids = Array.isArray(id) ? id : [id];
+          debounceNextSaveRef.current = true;
+          setSnippets(prev =>
+            prev.map(item => {
+              if (ids.includes(item.id)) {
+                const charCount = item.content.length;
+                const savedSec = Math.round(charCount * 0.3);
+                return {
+                  ...item,
+                  copyCount: (item.copyCount || 0) + 1,
+                  savedTimeSec: (item.savedTimeSec || 0) + savedSec,
+                };
+              }
+              return item;
+            })
+          );
+        }
+      } else {
+        addToast('コピーに失敗しました。ブラウザのアクセス権限を確認してください。', 'error');
+      }
+    },
+    [addToast]
+  );
 
   const handleSaveSnippet = (formData: Omit<Snippet, 'createdAt' | 'updatedAt' | 'isDeleted'> & { id?: number }) => {
     const now = new Date().toISOString();
@@ -298,7 +379,7 @@ export function useSnippets() {
     setSnippets(prev =>
       prev.map(item => {
         if (item.id === id) {
-          const { deletedAt, ...rest } = item;
+          const { deletedAt: _deletedAt, ...rest } = item;
           return {
             ...rest,
             isDeleted: false,
@@ -344,7 +425,7 @@ export function useSnippets() {
     setSnippets(prev =>
       prev.map(item => {
         if (ids.includes(item.id)) {
-          const { deletedAt, ...rest } = item;
+          const { deletedAt: _deletedAt, ...rest } = item;
           return {
             ...rest,
             isDeleted: false,
@@ -363,21 +444,24 @@ export function useSnippets() {
     addToast(`${ids.length}件の定型文をデータベースから一括で永久削除しました。`, 'error');
   };
 
-  const handleTogglePin = (id: number) => {
-    setSnippets(prev =>
-      prev.map(item => {
-        if (item.id === id) {
-          return {
-            ...item,
-            isPinned: !item.isPinned,
-            updatedAt: new Date().toISOString(),
-          };
-        }
-        return item;
-      })
-    );
-    addToast('定型文のピン留め状態を変更しました。', 'success');
-  };
+  const handleTogglePin = useCallback(
+    (id: number) => {
+      setSnippets(prev =>
+        prev.map(item => {
+          if (item.id === id) {
+            return {
+              ...item,
+              isPinned: !item.isPinned,
+              updatedAt: new Date().toISOString(),
+            };
+          }
+          return item;
+        })
+      );
+      addToast('定型文のピン留め状態を変更しました。', 'success');
+    },
+    [addToast]
+  );
 
   const handleGenerateMock = async (count: number) => {
     const start = performance.now();
@@ -385,8 +469,7 @@ export function useSnippets() {
     let mockData: Snippet[] = [];
     if (isTauri) {
       try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        mockData = await invoke<Snippet[]>('generate_mock_snippets', { count, startId });
+        mockData = await invokeCommand<Snippet[]>('generate_mock_snippets', { count, startId });
       } catch (e) {
         console.error('Failed to generate mock snippets via Rust backend:', e);
         mockData = generateMockSnippets(count, startId);
@@ -417,6 +500,7 @@ export function useSnippets() {
     themeMode,
     setThemeMode,
     snippets,
+    snippetsSyncVersion,
     activeTab,
     setActiveTab,
     selectedSnippetId,

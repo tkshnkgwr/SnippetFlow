@@ -4,6 +4,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.0] - 2026-12-21
+
+### Changed
+- **Performance & Architecture Optimization (`src-tauri/src/`, `src/`)**:
+  - Introduced shared backend `AppState` in Rust to eliminate full `snippets` JSON round-trips on search, tag suggestion, merge, stats, and benchmark IPC calls (`lib.rs`, `storage.rs`, `operations.rs`).
+  - Skipped redundant JS fallback calculations (`fallbackSearch`, `fallbackStats`, `fallbackSuggestedTags`) under Tauri and added debouncing (150ms for search/tag suggestions, 300ms for copy-count `save_snippets` with flush-on-close) (`SnippetList.tsx`, `StatsPanel.tsx`, `SnippetForm.tsx`, `useSnippets.ts`).
+  - Centralized Tauri IPC and window helpers in `src/lib/tauri.ts` with static imports, removing repeated dynamic `import()` calls.
+  - Decoupled `SnippetTooltip` via `forwardRef` + `useImperativeHandle` with direct `translate3d` DOM updates, wrapped `SnippetCard` in `React.memo` with memoized `highlightRegex`, and added lightweight virtual scrolling for lists over 150 items.
+  - Configured startup window visibility (`visible: false`) and triggered `show()` after initial data load completes (`tauri.conf.json`, `capabilities/default.json`, `useSnippets.ts`).
+- **Dependency Updates & Cleanup (`Cargo.toml`, `Cargo.lock`, `package.json`, `src/`, `docs/`)**:
+  - Updated dependencies including `tauri` (`2.13.1`), `tauri-plugin-log` (`2.10.2`), `tauri-plugin-single-instance` (`2.5.5`), `rfd` (`0.18.0`), `chrono` (`0.4.46`), and `common_lib` (`0.6.0`).
+  - Consolidated `DbSnippet`/`TauriSnippet` into a single `Snippet` struct and unified tag suggestions on `common_lib::text::suggest_tags` (`models.rs`, `operations.rs`).
+  - Removed unused `is_storage_encrypted` IPC, unused `PerformanceStats` type, unnecessary `backdrop-blur-*`/continuous animations, undefined CSS classes, external Google Fonts `@import`, and leftover template title in `index.html`.
+  - Moved build-only npm packages to `devDependencies` and removed the unused `windows_desktop` Cargo feature from `src-tauri/Cargo.toml`.
+  - Marked all 6 Ver.2.0 lightweight/audit items complete in bilingual `TODO.md`.
+
+---
+
 ## [1.17.2] - 2026-11-20
 
 ### Fixed

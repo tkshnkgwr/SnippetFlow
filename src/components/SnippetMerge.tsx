@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { ArrowLeft, Copy, Check, ChevronUp, ChevronDown, ListPlus, FileText } from 'lucide-react';
 import { Snippet } from '../types';
+import { isTauriEnv, invokeCommand } from '../lib/tauri';
 
 /**
  * 複数定型文の結合画面コンポーネントのProps定義。
@@ -37,6 +38,13 @@ export default function SnippetMerge({
   const [orderedIds, setOrderedIds] = useState<number[]>([]);
   const [separator, setSeparator] = useState<string>('\n\n');
   const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   // 初期表示時、propsから渡された選択リストがある場合はそれをセットし、無ければ最初の2件をデフォルトにする
   useEffect(() => {
@@ -93,10 +101,9 @@ export default function SnippetMerge({
 
   const handleCopy = async () => {
     let text = '';
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    if (isTauriEnv()) {
       try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        text = await invoke<string>('merge_snippets', { snippets, orderedIds, separator });
+        text = await invokeCommand<string>('merge_snippets', { orderedIds, separator });
       } catch (e) {
         console.error('Failed to merge snippets via Rust backend:', e);
         text = getMergedText();
@@ -108,7 +115,11 @@ export default function SnippetMerge({
     if (text) {
       onCopyText(text, '結合された定型文', orderedIds);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
     }
   };
 

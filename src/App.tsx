@@ -41,6 +41,7 @@ export default function App() {
     themeMode,
     setThemeMode,
     snippets,
+    snippetsSyncVersion,
     activeTab,
     setActiveTab,
     selectedSnippetId,
@@ -132,7 +133,7 @@ export default function App() {
           <div
             key={toast.id}
             // UPDATE 2026-06-30: トーストポップアップもダークモードの配色（dark:bg-slate-900 dark:border-slate-800）に対応
-            className={`p-3.5 rounded-xl shadow-lg border text-xs font-sans font-medium flex items-start space-x-2.5 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 transform transition-all duration-300 animate-slide-in ${
+            className={`p-3.5 rounded-xl shadow-lg border text-xs font-sans font-medium flex items-start space-x-2.5 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 transform transition-all duration-300 ${
               toast.type === 'success'
                 ? 'border-emerald-200 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-400'
                 : toast.type === 'error'
@@ -150,7 +151,7 @@ export default function App() {
 
       {/* ヘルプダイアログモーダル */}
       {showHelpModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-fade-in" id="help-modal">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60" id="help-modal">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl max-w-2xl w-full h-[620px] max-h-[88vh] overflow-hidden flex flex-col">
             {/* ヘッダー */}
             <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-950/50 shrink-0">
@@ -584,6 +585,7 @@ export default function App() {
         {activeTab === 'list' ? (
           <SnippetList
             snippets={snippets}
+            snippetsSyncVersion={snippetsSyncVersion}
             sortCriterion={sortCriterion}
             onSortCriterionChange={setSortCriterion}
             onAddSnippet={() => {
@@ -662,6 +664,7 @@ export default function App() {
             {activeTab === 'performance' && (
               <StatsPanel
                 snippets={snippets}
+                snippetsSyncVersion={snippetsSyncVersion}
                 onGenerateMock={handleGenerateMock}
                 onClearMock={handleClearMock}
                 queryTimeMs={queryTimeMs}
@@ -676,7 +679,7 @@ export default function App() {
         <span>© 2026 SnippetFlow • すべてのデータは安全にローカル保存されます</span>
         <div className="flex items-center space-x-3 text-slate-400 dark:text-slate-500">
           <span className="flex items-center">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5 animate-pulse"></span>
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5"></span>
             {isTauri ? 'ネイティブ暗号化ストレージ (%APPDATA%)' : 'ブラウザ LocalStorage'}
           </span>
         </div>

@@ -46,9 +46,9 @@ export const SnippetMultiSelectBar: React.FC<SnippetMultiSelectBarProps> = ({
   if (selectedIds.length === 0) return null;
 
   return (
-    <div className="fixed bottom-6 left-1/2 -translate-x-1/2 bg-slate-900 text-white px-5 py-3 rounded-full shadow-2xl flex items-center justify-between gap-4 border border-slate-800 shrink-0 z-50 animate-slide-up">
+    <div className="fixed bottom-6 left-1/2 -translate-x-1/2 bg-slate-900 text-white px-5 py-3 rounded-full shadow-2xl flex items-center justify-between gap-4 border border-slate-800 shrink-0 z-50">
       <div className="flex items-center space-x-2 text-xs font-sans">
-        <span className="w-2 h-2 rounded-full bg-indigo-400 animate-pulse"></span>
+        <span className="w-2 h-2 rounded-full bg-indigo-400"></span>
         <span><strong>{selectedIds.length}</strong> 件選択中</span>
       </div>
 

@@ -44,17 +44,13 @@ export type ActiveTab = 'list' | 'create' | 'edit' | 'compare' | 'merge' | 'perf
 export type SortCriterion = 'updated_at_desc' | 'updated_at_asc' | 'created_at_desc' | 'title_asc' | 'copy_count_desc';
 
 /**
- * パフォーマンス診断画面で表示される統計データ指標。
+ * おすすめタグの提案結果。
  */
-export interface PerformanceStats {
-  /** バックエンドクエリ検索実行時間（ミリ秒） */
-  queryTimeMs: number;
-  /** 総スニペットレコード数 */
-  totalRecords: number;
-  /** データベース種別表現 */
-  dbType: 'JSON' | 'SQLite (Simulated)' | 'PostgreSQL (Future)';
-  /** キャッシュヒットの有無 */
-  cacheHit: boolean;
+export interface SuggestedTag {
+  /** タグ名 */
+  tag: string;
+  /** スコア（テキスト一致スコア、一致なしの場合は全体使用頻度） */
+  score: number;
 }
 
 /**
